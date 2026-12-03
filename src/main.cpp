@@ -12,6 +12,7 @@
 #include <QFileSystemWatcher>
 #include <QFont>
 #include <QIcon>
+#include <QImage>
 #include <QMainWindow>
 #include <QMatrix4x4>
 #include <QMessageBox>
@@ -27,6 +28,7 @@
 #include <QOpenGLWidget>
 #include <QPainter>
 #include <QPalette>
+#include <QPixmap>
 #include <QPointer>
 #include <QStatusBar>
 #include <QSurfaceFormat>
@@ -38,40 +40,215 @@
 #include <QSizePolicy>
 #include <QTextStream>
 #include <QTimer>
+#include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 
 struct Palette {
+    bool isLight = false;
     QColor background {"#121212"};
-    QColor panel {"#1e1e1e"};
+    QColor panel {"#0d0d0d"};
+    QColor surface {"#1e1e1e"};
+    QColor button {"#1e1e1e"};
+    QColor alternateBase {"#191919"};
     QColor foreground {"#bebebe"};
     QColor accent {"#e68e0d"};
-    QColor muted {"#333333"};
-    QColor selection {"#2a2a2a"};
+    QColor link {"#e68e0d"};
+    QColor meshColor {"#e68e0d"};
+    QColor border {"#333333"};
+    QColor selection {"#5c3d10"};
+    QColor selectionForeground {"#ffffff"};
     QColor disabled {"#555555"};
 };
 
+static double relativeLuminance(const QColor &color)
+{
+    auto channel = [](double v) {
+        return v <= 0.03928 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(color.redF())
+         + 0.7152 * channel(color.greenF())
+         + 0.0722 * channel(color.blueF());
+}
+
+static double contrastRatio(const QColor &a, const QColor &b)
+{
+    const double la = relativeLuminance(a);
+    const double lb = relativeLuminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+static QColor blendColor(const QColor &a, const QColor &b, double t)
+{
+    const double u = 1.0 - t;
+    return QColor::fromRgbF(
+        qBound(0.0, a.redF() * u + b.redF() * t, 1.0),
+        qBound(0.0, a.greenF() * u + b.greenF() * t, 1.0),
+        qBound(0.0, a.blueF() * u + b.blueF() * t, 1.0));
+}
+
+static QColor bestContrast(const QColor &background, std::initializer_list<QColor> candidates)
+{
+    QColor best("#ffffff");
+    double bestRatio = -1.0;
+    for (const QColor &candidate : candidates) {
+        if (!candidate.isValid()) continue;
+        const double ratio = contrastRatio(candidate, background);
+        if (ratio > bestRatio) {
+            bestRatio = ratio;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+static QColor ensureContrast(const QColor &color, const QColor &background, const QColor &target, double minRatio)
+{
+    if (contrastRatio(color, background) >= minRatio) return color;
+    for (int step = 1; step <= 10; ++step) {
+        const QColor candidate = blendColor(color, target, step * 0.1);
+        if (contrastRatio(candidate, background) >= minRatio) return candidate;
+    }
+    return bestContrast(background, {target, QColor("#000000"), QColor("#ffffff")});
+}
+
+static QString themeDirectory()
+{
+    const QString overrideDir = qEnvironmentVariable("SCRY_THEME_DIR").trimmed();
+    if (!overrideDir.isEmpty()) return overrideDir;
+    return QDir::homePath() + "/.local/state/omarchy/current/theme";
+}
+
+static QColor parseHexColor(QString raw)
+{
+    raw = raw.trimmed();
+    if (raw.isEmpty()) return {};
+    if (raw.startsWith('"')) {
+        const int end = raw.indexOf('"', 1);
+        if (end < 0) return {};
+        raw = raw.mid(1, end - 1).trimmed();
+    } else if (raw.startsWith('\'')) {
+        const int end = raw.indexOf('\'', 1);
+        if (end < 0) return {};
+        raw = raw.mid(1, end - 1).trimmed();
+    } else {
+        const int commentPos = raw.startsWith('#') ? raw.indexOf('#', 1) : raw.indexOf('#');
+        if (commentPos >= 0) raw = raw.left(commentPos);
+        raw = raw.trimmed();
+    }
+    if (raw.startsWith('#')) raw.remove(0, 1);
+    if (raw.size() != 6) return {};
+    for (const QChar ch : raw) {
+        const ushort u = ch.unicode();
+        const bool isHex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+        if (!isHex) return {};
+    }
+    return QColor('#' + raw);
+}
+
+static QPixmap themedIcon(const QColor &tint, int size, qreal dpr = 1.0)
+{
+    const qreal scale = qMax<qreal>(1.0, dpr);
+    const int px = qMax(1, int(std::lround(size * scale)));
+    QImage source(":/Scry.png");
+    if (source.isNull()) return {};
+    source = source.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                   .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QImage tinted(source.size(), QImage::Format_ARGB32_Premultiplied);
+    tinted.fill(Qt::transparent);
+    QPainter painter(&tinted);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.drawImage(0, 0, source);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(tinted.rect(), tint);
+    painter.end();
+    tinted.setDevicePixelRatio(scale);
+    return QPixmap::fromImage(tinted);
+}
+
 static Palette readPalette()
 {
-    Palette p;
-    QFile file(QDir::homePath() + "/.local/state/omarchy/current/theme/colors.toml");
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return p;
+    QFile file(QDir(themeDirectory()).filePath("colors.toml"));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return Palette{};
+
+    QColor rawBackground;
+    QColor rawDarkBackground;
+    QColor rawLighterBackground;
+    QColor rawForeground;
+    QColor rawAccent;
+    QColor rawMuted;
+    QColor rawDarkForeground;
+    QColor rawSelection;
+    QColor rawSelectionBackground;
+    QColor rawSelectionForeground;
+
     while (!file.atEnd()) {
         const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.isEmpty() || line.startsWith('#')) continue;
         const int eq = line.indexOf('=');
         if (eq < 0) continue;
         const QString key = line.left(eq).trimmed();
-        const QString value = line.mid(eq + 1).trimmed().remove('"').remove('\'');
-        const QColor color(value);
+        const QColor color = parseHexColor(line.mid(eq + 1));
         if (!color.isValid()) continue;
-        if (key == "background") p.background = color;
-        else if (key == "lighter_background") p.panel = color;
-        else if (key == "foreground") p.foreground = color;
-        else if (key == "accent") p.accent = color;
-        else if (key == "muted") p.muted = color;
-        else if (key == "selection") p.selection = color;
-        else if (key == "dark_foreground") p.disabled = color;
+        if (key == "background") rawBackground = color;
+        else if (key == "dark_background") rawDarkBackground = color;
+        else if (key == "lighter_background") rawLighterBackground = color;
+        else if (key == "foreground") rawForeground = color;
+        else if (key == "accent") rawAccent = color;
+        else if (key == "muted") rawMuted = color;
+        else if (key == "dark_foreground") rawDarkForeground = color;
+        else if (key == "selection") rawSelection = color;
+        else if (key == "selection_background") rawSelectionBackground = color;
+        else if (key == "selection_foreground") rawSelectionForeground = color;
     }
+
+    Palette p;
+    p.background = rawBackground.isValid() ? rawBackground : QColor("#121212");
+    p.isLight = p.background.lightnessF() >= 0.5;
+    p.foreground = rawForeground.isValid() ? rawForeground : (p.isLight ? QColor("#111111") : QColor("#bebebe"));
+    p.accent = rawAccent.isValid() ? rawAccent : (p.isLight ? QColor("#2563eb") : QColor("#e68e0d"));
+    p.panel = rawDarkBackground.isValid()
+        ? rawDarkBackground
+        : (p.isLight ? blendColor(p.background, p.foreground, 0.06) : blendColor(p.background, QColor("#000000"), 0.25));
+    p.surface = rawLighterBackground.isValid()
+        ? rawLighterBackground
+        : (p.isLight ? blendColor(p.background, p.foreground, 0.10) : blendColor(p.background, p.foreground, 0.08));
+    p.button = p.isLight ? p.panel : p.surface;
+    p.alternateBase = blendColor(p.background, p.foreground, 0.04);
+
+    if (rawMuted.isValid() && contrastRatio(rawMuted, p.panel) >= 1.4)
+        p.border = rawMuted;
+    else if (contrastRatio(p.surface, p.panel) >= 1.4)
+        p.border = p.surface;
+    else
+        p.border = ensureContrast(blendColor(p.panel, p.foreground, 0.25), p.panel, p.foreground, 1.4);
+
+    const QColor rawSel = rawSelectionBackground.isValid() ? rawSelectionBackground : rawSelection;
+    if (rawSel.isValid() && contrastRatio(rawSel, p.background) >= 1.35) {
+        p.selection = rawSel;
+    } else {
+        const QColor accentBlend = blendColor(p.background, p.accent, 0.35);
+        if (contrastRatio(accentBlend, p.background) >= 1.35)
+            p.selection = accentBlend;
+        else
+            p.selection = ensureContrast(blendColor(p.background, p.accent, 0.65), p.background, p.foreground, 1.35);
+    }
+
+    if (rawSelectionForeground.isValid() && contrastRatio(rawSelectionForeground, p.selection) >= 4.5)
+        p.selectionForeground = rawSelectionForeground;
+    else
+        p.selectionForeground = bestContrast(p.selection, {p.foreground, p.background, QColor("#ffffff"), QColor("#000000")});
+
+    if (rawDarkForeground.isValid() && contrastRatio(rawDarkForeground, p.panel) >= 2.5)
+        p.disabled = rawDarkForeground;
+    else if (rawMuted.isValid() && contrastRatio(rawMuted, p.panel) >= 2.5)
+        p.disabled = rawMuted;
+    else
+        p.disabled = ensureContrast(blendColor(p.panel, p.foreground, 0.55), p.panel, p.foreground, 2.5);
+
+    p.link = ensureContrast(p.accent, p.panel, p.foreground, 3.0);
+    p.meshColor = ensureContrast(p.accent, p.background, p.foreground, 3.0);
     return p;
 }
 
@@ -204,7 +381,7 @@ protected:
         program->bind();
         program->setUniformValue("mvp", projection * view * object);
         program->setUniformValue("normalMatrix", (view * object).normalMatrix());
-        program->setUniformValue("baseColor", QVector3D(colors.accent.redF(), colors.accent.greenF(), colors.accent.blueF()));
+        program->setUniformValue("baseColor", QVector3D(colors.meshColor.redF(), colors.meshColor.greenF(), colors.meshColor.blueF()));
         vao.bind();
         glDrawArrays(GL_TRIANGLES, 0, int(model.data.size() / 6));
         vao.release();
@@ -294,9 +471,13 @@ public:
         QAction *aboutAction = toolbar->addAction("About");
         connect(aboutAction, &QAction::triggered, this, &Window::showAbout);
         statusBar()->showMessage("Open or drop an STL or 3MF file");
-        const QString themeDir = QDir::homePath() + "/.local/state/omarchy/current/theme";
-        if (QFileInfo::exists(themeDir)) watcher.addPath(themeDir);
-        connect(&watcher, &QFileSystemWatcher::directoryChanged, this, [this] { applyTheme(); });
+        refreshThemeWatch();
+        auto reloadTheme = [this] {
+            refreshThemeWatch();
+            applyTheme();
+        };
+        connect(&watcher, &QFileSystemWatcher::directoryChanged, this, reloadTheme);
+        connect(&watcher, &QFileSystemWatcher::fileChanged, this, reloadTheme);
         applyTheme();
     }
 
@@ -339,9 +520,9 @@ private:
         layout->setContentsMargins(20, 20, 20, 20);
         layout->setSpacing(10);
 
-        auto *icon = new QLabel;
-        icon->setPixmap(qApp->windowIcon().pixmap(72, 72));
-        layout->addWidget(icon);
+        aboutIcon = new QLabel;
+        aboutIcon->setPixmap(themedIcon(currentPalette.foreground, 72, dialog.devicePixelRatioF()));
+        layout->addWidget(aboutIcon);
         auto *heading = new QLabel("Scry " + qApp->applicationVersion());
         QFont font = heading->font();
         font.setPointSize(17);
@@ -352,7 +533,7 @@ private:
 
         githubLink = new QLabel;
         githubLink->setOpenExternalLinks(true);
-        setGithubLinkColor(readPalette().accent);
+        setGithubLinkColor(currentPalette.link);
         layout->addWidget(githubLink);
         layout->addWidget(new QLabel("MIT License · Copyright © 2026 seth-reee"));
 
@@ -377,40 +558,91 @@ private:
                                         "style=\"color: %1;\">GitHub profile</a>").arg(accent.name()));
     }
 
+    void refreshThemeWatch()
+    {
+        const QString dir = themeDirectory();
+        const QString file = QDir(dir).filePath("colors.toml");
+        const QString parent = QFileInfo(dir).dir().absolutePath();
+        const QStringList candidates = {file, dir, parent};
+        for (const QString &path : candidates) {
+            if (!path.isEmpty() && QFileInfo::exists(path) &&
+                !watcher.files().contains(path) && !watcher.directories().contains(path)) {
+                watcher.addPath(path);
+            }
+        }
+    }
+
     void applyTheme()
     {
         const Palette p = readPalette();
+        currentPalette = p;
         view->setPaletteColors(p);
-        setGithubLinkColor(p.accent);
-        QPalette palette = qApp->palette();
-        palette.setColor(QPalette::Window, p.background);
+        setGithubLinkColor(p.link);
+
+        const QIcon appIcon(themedIcon(p.foreground, 64, devicePixelRatioF()));
+        if (!appIcon.isNull()) {
+            qApp->setWindowIcon(appIcon);
+            setWindowIcon(appIcon);
+        }
+        if (aboutIcon)
+            aboutIcon->setPixmap(themedIcon(p.foreground, 72, aboutIcon->devicePixelRatioF()));
+
+        QPalette palette(p.button, p.panel);
+        palette.setColor(QPalette::Window, p.panel);
         palette.setColor(QPalette::WindowText, p.foreground);
-        palette.setColor(QPalette::Base, p.panel);
-        palette.setColor(QPalette::AlternateBase, p.background);
+        palette.setColor(QPalette::Base, p.background);
+        palette.setColor(QPalette::AlternateBase, p.alternateBase);
         palette.setColor(QPalette::Text, p.foreground);
-        palette.setColor(QPalette::Button, p.panel);
+        palette.setColor(QPalette::Button, p.button);
         palette.setColor(QPalette::ButtonText, p.foreground);
+        palette.setColor(QPalette::BrightText, p.selectionForeground);
         palette.setColor(QPalette::Highlight, p.selection);
-        palette.setColor(QPalette::HighlightedText, p.foreground);
-        palette.setColor(QPalette::ToolTipBase, p.panel);
+        palette.setColor(QPalette::HighlightedText, p.selectionForeground);
+        palette.setColor(QPalette::Link, p.link);
+        palette.setColor(QPalette::LinkVisited, blendColor(p.link, p.foreground, 0.25));
+        palette.setColor(QPalette::PlaceholderText, p.disabled);
+        palette.setColor(QPalette::ToolTipBase, p.background);
         palette.setColor(QPalette::ToolTipText, p.foreground);
+        palette.setColor(QPalette::Light, p.isLight ? p.background : p.button.lighter(135));
+        palette.setColor(QPalette::Mid, p.border);
+        palette.setColor(QPalette::Dark, p.isLight ? p.border : p.panel.darker(140));
         palette.setColor(QPalette::Disabled, QPalette::WindowText, p.disabled);
         palette.setColor(QPalette::Disabled, QPalette::Text, p.disabled);
         palette.setColor(QPalette::Disabled, QPalette::ButtonText, p.disabled);
+        palette.setColor(QPalette::Disabled, QPalette::Highlight, p.border);
+        palette.setColor(QPalette::Disabled, QPalette::HighlightedText, p.disabled);
         qApp->setPalette(palette);
-        qApp->setStyleSheet(QString(
-            "QMainWindow, QToolBar, QStatusBar { background: %1; color: %2; } "
-            "QDialog { background: %3; color: %2; } "
-            "QToolButton { color: %2; background: transparent; padding: 6px 12px; } "
-            "QToolButton:hover { background: %4; color: %5; } "
-            "QPushButton, QLineEdit, QComboBox { padding: 7px 10px; border: 1px solid %4; border-radius: 6px; } "
-            "QPushButton:hover { border-color: %5; } "
-            "QTextBrowser, QTreeView, QListView { border: 1px solid %4; } "
-            "QStatusBar { border-top: 1px solid %4; }")
-            .arg(p.panel.name(), p.foreground.name(), p.background.name(),
-                 p.muted.name(), p.accent.name()));
+
+        QString styleSheet;
+        styleSheet += QString(
+            "QMainWindow, QToolBar, QStatusBar, QDialog { background: %1; color: %2; } "
+            "QLabel { color: %2; background: transparent; } "
+            "QLabel:disabled { color: %3; } "
+            "QToolBar { border: none; border-bottom: 1px solid %4; } "
+            "QStatusBar { border-top: 1px solid %4; } ")
+            .arg(p.panel.name(), p.foreground.name(), p.disabled.name(), p.border.name());
+        styleSheet += QString(
+            "QToolButton { color: %1; background: transparent; padding: 6px 12px; border: none; border-radius: 4px; } "
+            "QToolButton:hover, QToolButton:pressed { background: %2; color: %3; } "
+            "QToolButton:disabled { color: %4; } ")
+            .arg(p.foreground.name(), p.selection.name(), p.selectionForeground.name(), p.disabled.name());
+        styleSheet += QString(
+            "QPushButton { background: %1; color: %2; padding: 7px 14px; border: 1px solid %3; border-radius: 6px; } "
+            "QPushButton:hover { border-color: %4; } "
+            "QPushButton:pressed { background: %5; color: %6; border-color: %4; } "
+            "QPushButton:disabled { color: %7; border-color: %3; } ")
+            .arg(p.button.name(), p.foreground.name(), p.border.name(),
+                 p.link.name(), p.selection.name(), p.selectionForeground.name(), p.disabled.name());
+        styleSheet += QString(
+            "QLineEdit, QComboBox { background: %1; color: %2; padding: 7px 10px; border: 1px solid %3; border-radius: 6px; } "
+            "QTextBrowser, QTreeView, QListView { background: %1; color: %2; border: 1px solid %3; } "
+            "QToolTip { background: %1; color: %2; border: 1px solid %3; padding: 4px 6px; }")
+            .arg(p.background.name(), p.foreground.name(), p.border.name());
+        qApp->setStyleSheet(styleSheet);
     }
     View *view = nullptr;
+    Palette currentPalette;
+    QPointer<QLabel> aboutIcon;
     QPointer<QLabel> githubLink;
     QFileSystemWatcher watcher;
 };
@@ -449,7 +681,8 @@ int main(int argc, char **argv)
     app.setStyle("Fusion");
     app.setApplicationName("scry");
     app.setApplicationVersion(SCRY_VERSION);
-    app.setWindowIcon(QIcon(":/Scry.png"));
+    const QIcon initialIcon(themedIcon(readPalette().foreground, 64, app.devicePixelRatio()));
+    app.setWindowIcon(initialIcon.isNull() ? QIcon(":/Scry.png") : initialIcon);
     QCommandLineParser parser;
     configureParser(parser);
     parser.process(app);
