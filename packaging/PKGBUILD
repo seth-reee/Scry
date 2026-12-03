@@ -1,5 +1,5 @@
 pkgname=scry
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc='Lightweight STL and 3MF previewer with Omarchy theme support'
 arch=('x86_64' 'aarch64')
@@ -9,7 +9,7 @@ depends=('qt6-base' 'qt6-wayland' 'libglvnd' 'libzip' 'gcc-libs' 'glibc')
 makedepends=('cmake' 'ninja' 'pkgconf')
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('9dc18d21fc949a8622ca296c6d48d37062876e507128b9e24a93a58a012492ac')
+sha256sums=('c9d91e9c53ed9977f95e8a492957e4f865e82af22933d23c13333d92303ecc7d')
 
 build() {
   cmake -S "$srcdir/Scry-$pkgver" -B "$srcdir/build-$pkgver" -G Ninja \
